@@ -1,0 +1,17 @@
+# Render Blueprint — free web service (Python env)
+# Repo-r root-e ei file thakle Render dashboard theke
+# "New > Blueprint" diye ek click-e service toiri hoy.
+# Manual setup-eo ek-i setting: build/start command niche deya.
+services:
+  - type: web
+    name: website-audit
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: JOBS_DIR
+        value: /tmp/audit-jobs
