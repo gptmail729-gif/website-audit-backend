@@ -28,6 +28,8 @@ Report: reports/<site>_<date>/ folder e HTML + onek CSV + summary.txt
   history_compare.csv       ager audit-er sathe new/fixed/unchanged tulona
   history_snapshot.json     ei audit-er snapshot (porer tulonar jonno)
 
+Scaling Phase 1 (2026-12-22): parallel crawl --workers (default 8,
+1 = sequential), retry with backoff 403/429/5xx/timeout-e (404 noy).
 Top 3 (2026-12-22): history compare (--history), ignore list (--ignore),
 prioritized fix queue. Colab-e history_snapshot.json download kore porer
 bar upload korte hoy, session bondho hole Colab file muche fele.
@@ -39,17 +41,19 @@ import fnmatch
 import hashlib
 import html
 import json
+import math
 import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -73,7 +77,25 @@ class _RedirectRecorder(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch(url):
+# Retry hisab (thread-safe): 403/429/5xx/timeout-e abar try kore
+# false "broken" komano. 404/410 kokhono retry hoy na.
+_RETRY_LOCK = threading.Lock()
+RETRY_STATS = {"retries": 0, "recovered": 0}
+RETRYABLE = {403, 429, 500, 502, 503, 504}
+
+
+def _retry_wait(headers, attempt):
+    """Retry-After header thakle seta (max 10s), na hole 2s/5s backoff."""
+    for k, v in (headers or {}).items():
+        if k.lower() == "retry-after":
+            try:
+                return min(max(float(v), 0.5), 10.0)
+            except (TypeError, ValueError):
+                pass
+    return (2.0, 5.0)[min(attempt, 1)]
+
+
+def _fetch_once(url):
     """(status, final_url, headers, body, seconds, error, redirect_chain)"""
     rec = _RedirectRecorder()
     opener = urllib.request.build_opener(rec)
@@ -96,7 +118,26 @@ def fetch(url):
             f"{type(e).__name__}: {e}", rec.chain
 
 
-def head_info(url):
+def fetch(url, retries=2):
+    """fetch + retry: 403/429/5xx ba network fail hole 2 bar abar try.
+    Sesh 403/429 ager motoi bot-block hisebe thake, broken na."""
+    result = _fetch_once(url)
+    for attempt in range(retries):
+        status = result[0]
+        if status not in RETRYABLE and status != 0:
+            break
+        with _RETRY_LOCK:
+            RETRY_STATS["retries"] += 1
+        time.sleep(_retry_wait(result[2], attempt))
+        result = _fetch_once(url)
+        if result[0] == 200:
+            with _RETRY_LOCK:
+                RETRY_STATS["recovered"] += 1
+            break
+    return result
+
+
+def _head_once(url):
     """Chobi/external link er halka check: (status, size_bytes, final_url)"""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT},
                                  method="HEAD")
@@ -126,7 +167,24 @@ def head_info(url):
         return 0, 0, url
 
 
-def parallel_head(urls, workers=6):
+def head_info(url, retries=2):
+    """HEAD check + retry (403/429/5xx/timeout-e 2 bar abar)."""
+    status, size, final = _head_once(url)
+    for attempt in range(retries):
+        if status not in RETRYABLE and status != 0:
+            break
+        with _RETRY_LOCK:
+            RETRY_STATS["retries"] += 1
+        time.sleep(_retry_wait({}, attempt))
+        status, size, final = _head_once(url)
+        if status == 200:
+            with _RETRY_LOCK:
+                RETRY_STATS["recovered"] += 1
+            break
+    return status, size, final
+
+
+def parallel_head(urls, workers=8):
     out = {}
     if not urls:
         return out
@@ -233,33 +291,43 @@ def ssl_expiry(host):
 
 
 
-def crawl_discover(site, max_pages=100, delay=0.2):
-    """Sitemap na thakle homepage theke internal link dhore page khuje."""
+def crawl_discover(site, max_pages=100, delay=0.2, workers=8):
+    """Sitemap na thakle homepage theke internal link dhore page khuje.
+    Batch-e parallel fetch, kintu order BFS onujayi-i thake."""
     host = urllib.parse.urlparse(site).netloc.lower()
     start = site.rstrip("/") + "/"
     if fetch(start)[0] == 0 and start.startswith("https://"):
         start = "http://" + start[len("https://"):]  # purono site, https nai
     seen, queue, found = {norm_url(start)}, deque([start]), []
+    workers = max(1, workers)
     while queue and len(found) < max_pages:
-        url = queue.popleft()
-        status, final, _, body, _, _, _ = fetch(url)
-        if status != 200 or not body:
-            continue
-        found.append(url)
-        parser = PageParser()
-        try:
-            parser.feed(body.decode("utf-8", "ignore"))
-        except Exception:
-            continue
-        for link in parser.links:
-            absu = clean_url(urllib.parse.urljoin(final, link["href"]))
-            p = urllib.parse.urlparse(absu)
-            if p.scheme in ("http", "https") and p.netloc.lower() == host \
-                    and norm_url(absu) not in seen \
-                    and not re.search(r"\.(jpg|jpeg|png|webp|gif|svg|pdf|zip|css|js)$", p.path, re.I):
-                seen.add(norm_url(absu))
-                queue.append(absu)
-        time.sleep(delay)
+        batch = [queue.popleft() for _ in range(min(workers, len(queue)))]
+        if workers == 1:
+            results = [fetch(batch[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(fetch, batch))
+        for url, (status, final, _, body, _, _, _) in zip(batch, results):
+            if len(found) >= max_pages:
+                break
+            if status != 200 or not body:
+                continue
+            found.append(url)
+            parser = PageParser()
+            try:
+                parser.feed(body.decode("utf-8", "ignore"))
+            except Exception:
+                continue
+            for link in parser.links:
+                absu = clean_url(urllib.parse.urljoin(final, link["href"]))
+                p = urllib.parse.urlparse(absu)
+                if p.scheme in ("http", "https") and p.netloc.lower() == host \
+                        and norm_url(absu) not in seen \
+                        and not re.search(r"\.(jpg|jpeg|png|webp|gif|svg|pdf|zip|css|js)$", p.path, re.I):
+                    seen.add(norm_url(absu))
+                    queue.append(absu)
+        if workers == 1:
+            time.sleep(delay)
     return found
 
 # ------------------------------------------------------------------ parser
@@ -626,11 +694,103 @@ def is_listing_page(url):
     return False
 
 
+# Phase 3: similarity/cannibalization candidate hisab (report/debug er jonno)
+SIMILARITY_STATS = {}
+
+
+def _indexed_similar_pairs(items, threshold, stats_key):
+    """Inverted index diye candidate jora, tarpor exact Jaccard.
+
+    items: [(url, set), ...] — folafol all-pairs er sathe hubuhu ek.
+    Element duto bhage bhag: rare (df <= K) ar common (df > K).
+    1) Rare element share kora jora index theke candidate hoy
+       (posting list kokhonoi K er beshi na, tai candidate bisforon
+       hote pare na).
+    2) Rare share na kora jorar overlap sudhu common element-ei hote
+       pare. Jaccard >= t hole overlap >= t*|A| lagbei, tai jey
+       page-er common element t*|A| er kom ("dense" na), tar asol
+       jora obosshoi rare share korbe — 1 no. dhapai dhora porbe.
+       Baki dense-dense jora common-element bitset diye exact hisab
+       hoy (bit_count), set intersection er cheye onek druto.
+    Tai kono asol jora bad pore na, ar boilerplate-heavy site-eo
+    candidate set fule othe na.
+    """
+    items = [(u, s) for u, s in items if s]
+    n = len(items)
+    df = Counter()
+    for _, s in items:
+        df.update(s)
+    cap = max(50, n // 50)
+    common_bit = {}
+    masks = []
+    common_counts = []
+    index = {}
+    for i, (_, s) in enumerate(items):
+        mask = 0
+        common = 0
+        for x in s:
+            if df[x] > cap:
+                common += 1
+                bit = common_bit.get(x)
+                if bit is None:
+                    bit = common_bit[x] = len(common_bit)
+                mask |= 1 << bit
+            else:
+                index.setdefault(x, []).append(i)
+        masks.append(mask)
+        common_counts.append(common)
+    candidates = set()
+    for posting in index.values():
+        for a in range(len(posting)):
+            base = posting[a] * n
+            for b in range(a + 1, len(posting)):
+                candidates.add(base + posting[b])
+    pairs = []
+
+    def check(i, j, inter):
+        a, sa = items[i]
+        b, sb = items[j]
+        if min(len(sa), len(sb)) < threshold * max(len(sa), len(sb)):
+            return
+        union = len(sa) + len(sb) - inter
+        sim = inter / union if union else 0
+        if sim >= threshold:
+            pairs.append((round(sim, 3), a, b))
+
+    for code in candidates:
+        i, j = divmod(code, n)
+        check(i, j, len(items[i][1] & items[j][1]))
+    dense = [i for i in range(n)
+             if common_counts[i] >= math.ceil(threshold * len(items[i][1]))]
+    dense_checked = 0
+    for a in range(len(dense)):
+        i = dense[a]
+        for b in range(a + 1, len(dense)):
+            j = dense[b]
+            if i * n + j in candidates:
+                continue
+            dense_checked += 1
+            # rare share nai, tai overlap = common bitset overlap-i
+            check(i, j, (masks[i] & masks[j]).bit_count())
+    SIMILARITY_STATS[stats_key] = {
+        "pages": n,
+        "all_pairs": n * (n - 1) // 2,
+        "candidates": len(candidates),
+        "dense_pages": len(dense),
+        "dense_pairs_checked": dense_checked,
+        "index_keys": len(index),
+        "common_keys": len(common_bit),
+        "max_posting": max((len(v) for v in index.values()), default=0),
+    }
+    return sorted(pairs, reverse=True)
+
+
 def similarity_pairs(pages, threshold=0.30):
     """Boilerplate (nav/footer) bad diye content similarity jora.
 
     Listing page (homepage/tag/author/pagination) bad: sudhu asol
     post page gulor moddhe duplicate/similar dhora hobe.
+    Phase 3: all-pairs er bodle inverted index (folafol ek-i).
     """
     sets = {p["url"]: shingles(p["_text"]) for p in pages
             if p["status"] == 200 and not is_listing_page(p["url"])}
@@ -639,16 +799,8 @@ def similarity_pairs(pages, threshold=0.30):
         df.update(s)
     limit = max(3, int(len(sets) * 0.3))
     sets = {u: {x for x in s if df[x] <= limit} for u, s in sets.items()}
-    urls = [u for u, s in sets.items() if len(s) >= 20]
-    pairs = []
-    for i, a in enumerate(urls):
-        for b in urls[i + 1:]:
-            inter = len(sets[a] & sets[b])
-            union = len(sets[a] | sets[b])
-            sim = inter / union if union else 0
-            if sim >= threshold:
-                pairs.append((round(sim, 3), a, b))
-    return sorted(pairs, reverse=True)
+    items = [(u, s) for u, s in sets.items() if len(s) >= 20]
+    return _indexed_similar_pairs(items, threshold, "similarity")
 
 
 def title_cannibalization(pages):
@@ -663,14 +815,8 @@ def title_cannibalization(pages):
     items = [(p["url"], tokens(p["title"] + " " + p["h1"]))
              for p in pages if p["status"] == 200 and p["title"]
              and not is_listing_page(p["url"])]
-    pairs = []
-    for i, (a, ta) in enumerate(items):
-        for b, tb in items[i + 1:]:
-            if ta and tb:
-                sim = len(ta & tb) / len(ta | tb)
-                if sim >= 0.8:
-                    pairs.append((round(sim, 3), a, b))
-    return sorted(pairs, reverse=True)
+    # Phase 3: token inverted index, threshold 0.8-e prefix khub chhoto
+    return _indexed_similar_pairs(items, 0.8, "cannibalization")
 
 
 def link_graph(pages, site_root):
@@ -1560,9 +1706,145 @@ def build_fix_queue(pages, broken_internal, broken_external, orphans,
     return rows
 
 
+# ------------------------------------------------- chunk crawl (Phase 2)
+def _crawl_pages(urls, host, workers, delay, label=""):
+    """Parallel page crawl, result sitemap order-ei (index diye bosano)."""
+    pages = [None] * len(urls)
+    if workers == 1:
+        for i, url in enumerate(urls):
+            pages[i] = audit_page(url, host)
+            print(f"{label}[{i + 1}/{len(urls)}] "
+                  f"{'OK ' if not pages[i]['issues'] else '!! '}"
+                  f"{pages[i]['status']} {url}  {pages[i]['issues'][:110]}",
+                  flush=True)
+            time.sleep(delay)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(audit_page, url, host): i
+                       for i, url in enumerate(urls)}
+            done = 0
+            for fut in as_completed(futures):
+                i = futures[fut]
+                pages[i] = fut.result()
+                done += 1
+                print(f"{label}[{done}/{len(urls)}] "
+                      f"{'OK ' if not pages[i]['issues'] else '!! '}"
+                      f"{pages[i]['status']} {urls[i]}  "
+                      f"{pages[i]['issues'][:110]}", flush=True)
+    return pages
+
+
+def _save_chunk(path, pages):
+    """Chunk state gzip JSON-e. Raw HTML na, audit_page-er extracted
+    record-i thake (_text soho, similarity/keyword parity-r jonno;
+    gzip-e size chhoto thake). Atomic: temp file -> rename, tai
+    majhpothe kill hole ordhek chunk save hoy na."""
+    import gzip
+    data = json.dumps({"pages": pages}, ensure_ascii=False).encode("utf-8")
+    tmp = path.with_suffix(".tmp")
+    with gzip.open(tmp, "wb") as f:
+        f.write(data)
+    tmp.replace(path)
+
+
+def _load_chunk(path):
+    import gzip
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        pages = json.load(f)["pages"]
+    for p in pages:  # JSON-e tuple list hoye jay, ferot tuple
+        p["_anchors"] = [tuple(a) for a in p.get("_anchors", [])]
+    return pages
+
+
+def _chunked_crawl(args, site, host, urls, sitemap_urls, robots_issues,
+                   ai_bots, workers):
+    """Chunk-e chunk-e crawl + save, resume support. Sob chunk shesh
+    hole sob page ekshathe ferot dey - global analysis combine step-e
+    ekbar-i hoy, tai orphan/similarity/hub hisab puro site-er."""
+    chunk_size = max(1, args.chunk_size)
+    chunks = [urls[i:i + chunk_size]
+              for i in range(0, len(urls), chunk_size)]
+    if getattr(args, "resume", None):
+        chunk_dir = Path(args.resume)
+        manifest = json.loads((chunk_dir / "manifest.json").read_text(
+            encoding="utf-8"))
+        if manifest["urls"] != urls:
+            print("WARNING: resume manifest-er URL list ekhonkar sitemap "
+                  "theke alada - manifest-er list-i use korchi "
+                  "(chunk miliye rakhar jonno)")
+            urls = manifest["urls"]
+            chunks = [urls[i:i + chunk_size]
+                      for i in range(0, len(urls), chunk_size)]
+        print(f"RESUME: {chunk_dir} theke continue korchi "
+              f"({len(chunks)} chunk, chunk-size {chunk_size})", flush=True)
+    else:
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        chunk_dir = (Path(__file__).parent / "reports" /
+                     f"{host.replace('.', '-')}_chunks_{stamp}")
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {"site": site, "host": host, "urls": urls,
+                    "sitemap_urls": sitemap_urls,
+                    "robots_issues": robots_issues, "ai_bots": ai_bots,
+                    "chunk_size": chunk_size,
+                    "created": datetime.now().isoformat(timespec="seconds")}
+        (chunk_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=1),
+            encoding="utf-8")
+        print(f"Chunk mode: {len(urls)} page, {len(chunks)} chunk "
+              f"(chunk-size {chunk_size}). State: {chunk_dir}\n"
+              f"Majhpothe theme gele resume: --resume {chunk_dir}",
+              flush=True)
+    pages = []
+    for idx, chunk_urls in enumerate(chunks, 1):
+        path = chunk_dir / f"chunk_{idx:03d}.json.gz"
+        if path.is_file():
+            try:
+                saved = _load_chunk(path)
+                if [p["url"] for p in saved] == chunk_urls:
+                    print(f"[Chunk {idx}/{len(chunks)}] save kora ache, "
+                          f"skip ({len(saved)} page) - mot "
+                          f"{len(pages) + len(saved)}/{len(urls)}",
+                          flush=True)
+                    pages += saved
+                    continue
+            except Exception as exc:
+                print(f"[Chunk {idx}/{len(chunks)}] save file noshto "
+                      f"({exc}), abar crawl korchi", flush=True)
+        print(f"[Chunk {idx}/{len(chunks)}] crawl: {len(chunk_urls)} page "
+              f"(mot {len(pages)}/{len(urls)} hoyeche)...", flush=True)
+        chunk_pages = _crawl_pages(chunk_urls, host, workers, args.delay,
+                                   label=f"  chunk {idx}: ")
+        _save_chunk(path, chunk_pages)
+        pages += chunk_pages
+        print(f"[Chunk {idx}/{len(chunks)}] save holo "
+              f"({path.stat().st_size // 1024}KB) - mot "
+              f"{len(pages)}/{len(urls)} page", flush=True)
+    print(f"Chunk crawl shesh: {len(pages)} page. Ekhon combine: "
+          "global analysis (orphan/similarity/hub/bridge) puro "
+          "site miliye ekbar hobe.", flush=True)
+    return pages, chunk_dir
+
+
 def run_audit(args):
+    with _RETRY_LOCK:
+        RETRY_STATS.update(retries=0, recovered=0)
+    workers = max(1, getattr(args, "workers", 8) or 8)
     robots_issues, ai_bots, lastmod, sitemap_urls = [], [], {}, []
-    if args.url:
+    resume_manifest = None
+    if getattr(args, "resume", None):
+        resume_manifest = json.loads(
+            (Path(args.resume) / "manifest.json").read_text(
+                encoding="utf-8"))
+        if not getattr(args, "chunk_size", 0):
+            args.chunk_size = resume_manifest["chunk_size"]
+        site = resume_manifest["site"]
+        urls = resume_manifest["urls"]
+        sitemap_urls = resume_manifest["sitemap_urls"]
+        robots_issues = resume_manifest["robots_issues"]
+        ai_bots = resume_manifest["ai_bots"]
+        print(f"[Step 1/6] Resume mode: {site} "
+              f"({len(urls)} page, manifest theke)", flush=True)
+    elif args.url:
         urls, site = [args.url], args.url
     else:
         site = args.site.rstrip("/")
@@ -1575,7 +1857,7 @@ def run_audit(args):
         if len(sitemap_urls) < 2:
             print("Sitemap nai/chhoto, homepage theke crawl kore page khujchi...")
             sitemap_urls = crawl_discover(
-                site, max_pages=args.limit or 100000)
+                site, max_pages=args.limit or 100000, workers=workers)
             print(f"Crawl kore page pelam: {len(sitemap_urls)}")
         if not sitemap_urls:
             print("Kono page pawa jayni. Link ta thik ache kina dekhen.")
@@ -1593,18 +1875,21 @@ def run_audit(args):
     if ignore_rules:
         print(f"Ignore list: {len(ignore_rules)} rule ({ignore_path}) - "
               "match kora issue error count/score-e dhora hobe na")
-    print(f"[Step 2/6] Page audit: {len(urls)} page eke eke check korchi...")
-    pages, link_sources, ext_sources = [], defaultdict(list), defaultdict(list)
-    for i, url in enumerate(urls, 1):
-        page = audit_page(url, host)
-        pages.append(page)
+    print(f"[Step 2/6] Page audit: {len(urls)} page check korchi "
+          f"({workers} worker parallel; report order sitemap onujayi)...")
+    if getattr(args, "chunk_size", 0) and not args.url:
+        pages, chunk_dir = _chunked_crawl(
+            args, site, host, urls, sitemap_urls, robots_issues,
+            ai_bots, workers)
+        urls = [p["url"] for p in pages]
+    else:
+        pages = _crawl_pages(urls, host, workers, args.delay)
+    link_sources, ext_sources = defaultdict(list), defaultdict(list)
+    for url, page in zip(urls, pages):
         for t in set(page["_internal"]):
             link_sources[t].append(url)
         for t in set(page["_external"]):
             ext_sources[t].append(url)
-        print(f"[{i}/{len(urls)}] {'OK ' if not page['issues'] else '!! '}"
-              f"{page['status']} {url}  {page['issues'][:110]}")
-        time.sleep(args.delay)
 
     # ---- broken internal / external, chobir size (parallel HEAD)
     broken_internal, broken_external, image_rows = [], [], []
@@ -1612,7 +1897,7 @@ def run_audit(args):
         known_ok = {norm_url(p["url"]) for p in pages if p["status"] == 200}
         to_check = [u for u in link_sources if norm_url(u) not in known_ok]
         print(f"\n[Step 3/6] Broken link check: {len(to_check)} internal URL...")
-        for u, (st, _, _) in parallel_head(to_check).items():
+        for u, (st, _, _) in parallel_head(to_check, workers).items():
             if st != 200:
                 broken_internal.append({
                     "broken_url": u, "status": st,
@@ -1620,7 +1905,7 @@ def run_audit(args):
                     "example_page": link_sources[u][0]})
     if not args.skip_external and ext_sources:
         print(f"[Step 3/6] External link check: {len(ext_sources)} URL...")
-        for u, (st, _, _) in parallel_head(list(ext_sources)).items():
+        for u, (st, _, _) in parallel_head(list(ext_sources), workers).items():
             if st not in (200, 403, 429):  # 403/429 = bot-block, vanga nao hote pare
                 broken_external.append({
                     "broken_url": u, "status": st,
@@ -1629,7 +1914,7 @@ def run_audit(args):
     if not args.skip_images:
         img_srcs = {i["src"] for p in pages for i in p["_images"]}
         print(f"[Step 4/6] Chobi check: {len(img_srcs)} unique chobi...")
-        info = parallel_head(sorted(img_srcs))
+        info = parallel_head(sorted(img_srcs), workers)
         for p in pages:
             for img in p["_images"]:
                 st, size, _ = info.get(img["src"], (0, 0, ""))
@@ -1794,6 +2079,13 @@ def run_audit(args):
         f"HTTP 200: {sum(1 for p in pages if p['status'] == 200)} | "
         f"Redirected: {sum(1 for p in pages if p['redirected'])} | "
         f"Errors: {sum(1 for p in pages if p['status'] != 200)}",
+        (f"Chunk mode: proti chunk {args.chunk_size} page, sob chunk "
+         "miliye ek report (global check puro site-er)"
+         if getattr(args, "chunk_size", 0) else
+         "Chunk mode: off (ekbare sob page)"),
+        f"Crawl: {workers} worker parallel | Retry: {RETRY_STATS['retries']} bar "
+        f"abar try, {RETRY_STATS['recovered']} ta recover hoyeche "
+        "(403/429/5xx/timeout-e; 404 retry hoy na)",
         f"Avg response: {sum(p['response_sec'] for p in pages) / max(len(pages),1):.2f}s | "
         f"Avg words: {sum(p['word_count'] for p in pages) // max(len(pages),1)}",
         "",
@@ -2078,7 +2370,9 @@ def run_audit(args):
             "broken_external": len(broken_external),
             "orphans": len(orphans), "sim_pairs": len(sim_pairs),
             "cannib": len(cannib), "fix_queue": len(fix_queue),
-            "ignored": len(ignored_rows), "history": history_info}
+            "ignored": len(ignored_rows), "history": history_info,
+            "workers": workers, "retries": RETRY_STATS["retries"],
+            "recovered": RETRY_STATS["recovered"]}
 
 
 
@@ -2585,7 +2879,13 @@ def main():
     ap.add_argument("--url", help="sudhu ekta page check")
     ap.add_argument("--limit", type=int, default=0,
                     help="koyta page (0 = unlimited, sob page)")
-    ap.add_argument("--delay", type=float, default=0.3)
+    ap.add_argument("--delay", type=float, default=0.3,
+                    help="sequential mode-e page-er majhe biroti "
+                         "(parallel mode-e lage na)")
+    ap.add_argument("--workers", type=int, default=8,
+                    help="eksathe koyta page crawl hobe (default 8; "
+                         "1 = ager sequential). Beshi dile site-e "
+                         "chap barbe, 8-i nirapod")
     ap.add_argument("--keywords", help="keyword CSV, coverage check er jonno")
     ap.add_argument("--skip-images", action="store_true")
     ap.add_argument("--skip-external", action="store_true")
@@ -2604,8 +2904,17 @@ def main():
     ap.add_argument("--ignore",
                     help="ignore.txt file: match kora issue error "
                          "count/score theke bad (ignore.sample.txt dekho)")
+    ap.add_argument("--chunk-size", type=int, default=0,
+                    help="boro site-er jonno: proti chunk-e koyta page "
+                         "crawl kore save hobe (jemon 500). 0 = ekbare "
+                         "sob (ager moto). Sheshe sob chunk miliye ekta "
+                         "report hobe")
+    ap.add_argument("--resume",
+                    help="theme jawa chunk audit-er folder "
+                         "(reports/<host>_chunks_...): save kora chunk "
+                         "skip kore baki theke continue hobe")
     args = ap.parse_args()
-    if not args.site and not args.url:
+    if not args.site and not args.url and not args.resume:
         print("WEBSITE AUDIT TOOL - jekono website er link din,")
         print("eke eke sob audit kore final result diye dibo.\n")
         try:
@@ -2629,6 +2938,7 @@ def main():
         import copy
         args_b = copy.copy(args)
         args_b.site, args_b.compare, args_b.url = args.compare, None, None
+        args_b.resume = None
         result_b = run_audit(args_b)
         if result_b is None:
             return 1
